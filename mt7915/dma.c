@@ -259,7 +259,7 @@ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
 	u32 irq_mask;
 	int err;
 
-	if (test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
+	if (!reset && test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
 		err = mt7915_npu_start(dev);
 		if (err)
 			return err;
@@ -470,7 +470,8 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
 			u8 wed_control_rx1 = is_mt7915(mdev) ? 1 : 2;
 
 			mt76_set(dev, MT_WFDMA_HOST_CONFIG,
-				 MT_WFDMA_HOST_CONFIG_WED);
+				 MT_WFDMA_HOST_CONFIG_WED |
+				 (dev->hif2 ? MT_WFDMA_HOST_CONFIG_PDMA_BAND : 0));
 			mt76_wr(dev, MT_WFDMA_WED_RING_CONTROL,
 				FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX0, 18) |
 				FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX1, 19) |
@@ -562,7 +563,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
 
 		if (mt7915_npu_active(dev))
 			ret = mt7915_npu_rx_ring(dev, MT_RXQ_MAIN,
-						MT7915_RX_RING_SIZE,
+						MT7915_NPU_RX_RING_SIZE,
 						MT_RXQ_RING_BASE(MT_RXQ_MAIN) +
 						MT_RXQ_ID(MT_RXQ_MAIN) * 0x10);
 		else
@@ -608,7 +609,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
 		/* rx data queue for band1 */
 		if (mt7915_npu_active(dev))
 			ret = mt7915_npu_rx_ring(dev, MT_RXQ_BAND1,
-						MT7915_RX_RING_SIZE,
+						MT7915_NPU_RX_RING_SIZE,
 						MT_RXQ_RING_BASE(MT_RXQ_BAND1) +
 						hif1_ofs +
 						MT_RXQ_ID(MT_RXQ_BAND1) * 0x10);
@@ -650,7 +651,8 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
 
 	if (mt7915_npu_active(dev)) {
 		err = mt7915_npu_stop(dev);
-		return err ? err : -EOPNOTSUPP;
+		if (err || !mt7915_npu_is_98k(dev))
+			return err ? err : -EOPNOTSUPP;
 	}
 
 	/* clean up hw queues */
@@ -697,6 +699,28 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
 
 	mt76_for_each_q_rx(&dev->mt76, i)
 		mt76_queue_rx_reset(dev, i);
+
+	if (mt7915_npu_is_98k(dev)) {
+		u32 hif1_ofs = dev->hif2 ? MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0) : 0;
+
+		if (!dev->phy.mt76->band_idx) {
+			err = mt7915_npu_rx_ring(dev, MT_RXQ_MAIN,
+						 MT7915_NPU_RX_RING_SIZE,
+						 MT_RXQ_RING_BASE(MT_RXQ_MAIN) +
+						 MT_RXQ_ID(MT_RXQ_MAIN) * 0x10);
+			if (err)
+				return err;
+		}
+		if (dev->dbdc_support || dev->phy.mt76->band_idx) {
+			err = mt7915_npu_rx_ring(dev, MT_RXQ_BAND1,
+						 MT7915_NPU_RX_RING_SIZE,
+						 MT_RXQ_RING_BASE(MT_RXQ_BAND1) +
+						 hif1_ofs +
+						 MT_RXQ_ID(MT_RXQ_BAND1) * 0x10);
+			if (err)
+				return err;
+		}
+	}
 
 	if (mtk_wed_device_active(wed) && is_mt7915(&dev->mt76))
 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,

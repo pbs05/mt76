@@ -523,6 +523,17 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
 		if (ieee80211_is_data_qos(fc)) {
 			seq_ctrl = le16_to_cpu(hdr->seq_ctrl);
 			qos_ctl = *ieee80211_get_qos_ctl(hdr);
+		} else if (ieee80211_is_back_req(fc) && mt7915_npu_active(dev) &&
+			   status->wcid &&
+			   skb->len >= sizeof(struct ieee80211_bar)) {
+			struct ieee80211_bar *bar = (struct ieee80211_bar *)hdr;
+			u16 ctrl = le16_to_cpu(bar->control);
+			u16 ssn = IEEE80211_SEQ_TO_SN(le16_to_cpu(bar->start_seq_num));
+			u8 tid = (ctrl & IEEE80211_BAR_CTRL_TID_INFO_MASK) >>
+				 IEEE80211_BAR_CTRL_TID_INFO_SHIFT;
+
+			mt7915_npu_bar(dev, phy->mt76->band_idx,
+				       status->wcid->idx, tid, ssn);
 		}
 	} else {
 		status->flag |= RX_FLAG_8023;

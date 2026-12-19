@@ -724,6 +724,9 @@ int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
 	if (mtk_wed_device_attach(wed))
 		return 0;
 
+	if (!mtk_wed_get_rx_capa(wed))
+		wed->wlan.rx_tbit[0] = wed->wlan.txfree_tbit;
+
 	*irq = wed->irq;
 	dev->mt76.dma_dev = wed->dev;
 

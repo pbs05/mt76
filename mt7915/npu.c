@@ -29,6 +29,7 @@
 /* EN7523 can return a slot index before SRAM auto-learning reaches 0x0f. */
 #define MT7915_NPU_PPE_FOE_UNHIT	0x0d
 #define MT7915_NPU_PPE_HIT_UNBIND	0x0e
+#define MT7916_NPU_98K_DRIVER_MODEL	2
 
 /* ClankerNPU host receive descriptor, 24 bytes on the wire. */
 struct mt7915_npu_desc {
@@ -59,6 +60,7 @@ struct mt7915_npu_queue {
 	bool napi_added;
 	bool irq_added;
 	bool napi_enabled;
+	bool shared_desc;
 	atomic64_t interrupts;
 	atomic64_t descriptors;
 	atomic64_t packets;
@@ -87,6 +89,8 @@ struct mt7915_npu {
 	u8 queue_mask;
 	u8 port;
 	u8 model;
+	u8 last_crsn;
+	atomic64_t ppe_learn;
 };
 
 /* A DBDC radio needs both channels; independent radios need one each. */
@@ -116,6 +120,11 @@ bool mt7915_npu_active(struct mt7915_dev *dev)
 	return !!dev->npu;
 }
 
+bool mt7915_npu_is_98k(struct mt7915_dev *dev)
+{
+	return dev->npu && airoha_npu_is_mt7916_rx_only(dev->npu->npu);
+}
+
 static int mt7915_npu_send(struct mt7915_dev *dev, unsigned int band,
 			   enum airoha_npu_wlan_set_cmd cmd, u32 val,
 			   gfp_t gfp)
@@ -140,8 +149,11 @@ static void mt7915_npu_drop_partial(struct mt7915_npu_queue *q)
 static struct sk_buff *mt7915_npu_rx(struct mt7915_npu_queue *q, u32 ctrl,
 				      u32 info, void *data)
 {
-	unsigned int len = FIELD_GET(MT7915_NPU_RX_LEN, ctrl);
-	unsigned int cur = FIELD_GET(MT7915_NPU_RX_CUR_LEN, ctrl);
+	bool is_98k = airoha_npu_is_mt7916_rx_only(q->dev->npu->npu);
+	unsigned int len = is_98k ? FIELD_GET(NPU_RX_DMA_DESC_LEN_MASK, ctrl) :
+				    FIELD_GET(MT7915_NPU_RX_LEN, ctrl);
+	unsigned int cur = is_98k ? FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl) :
+				    FIELD_GET(MT7915_NPU_RX_CUR_LEN, ctrl);
 	unsigned int part = FIELD_GET(MT7915_NPU_RX_PART, info);
 	unsigned int parts = FIELD_GET(MT7915_NPU_RX_PARTS, info);
 	struct sk_buff *skb;
@@ -197,6 +209,7 @@ static int mt7915_npu_poll(struct napi_struct *napi, int budget)
 	struct mt7915_dev *dev = q->dev;
 	struct airoha_npu *npu = dev->npu->npu;
 	enum mt76_rxq_id qid = MT_RXQ_NPU0 + q->local_band;
+	bool is_98k = airoha_npu_is_mt7916_rx_only(npu);
 	int done = 0;
 	s64 max;
 
@@ -217,7 +230,7 @@ static int mt7915_npu_poll(struct napi_struct *napi, int budget)
 		skb = mt7915_npu_rx(q, ctrl, info,
 				    q->buf + q->head * MT7915_NPU_BUF_SIZE);
 		if (skb && skb->len >= MT_TXD_SIZE) {
-			u32 rx_info = vendor;
+			u32 rx_info = is_98k ? info : vendor;
 
 			memset(skb->cb, 0, sizeof(skb->cb));
 			atomic64_inc(&q->packets);
@@ -301,14 +314,20 @@ int mt7915_npu_stop(struct mt7915_dev *dev)
 		airoha_npu_wlan_disable_irq(priv->npu, q->band);
 		if (!priv->published)
 			continue;
-		ret = mt7915_npu_send(dev, i, WLAN_FUNC_SET_WAIT_NPU_INIT_DONE,
-				      0, GFP_KERNEL);
+		if (airoha_npu_is_mt7916_rx_only(priv->npu))
+			ret = mt7915_npu_send(dev, i,
+					      WLAN_FUNC_SET_WAIT_IS_FORCE_TO_CPU,
+					      1, GFP_KERNEL);
+		else
+			ret = mt7915_npu_send(dev, i,
+					      WLAN_FUNC_SET_WAIT_NPU_INIT_DONE,
+					      0, GFP_KERNEL);
 		if (ret && !err)
 			err = ret;
 	}
 	priv->started = false;
 	priv->direct = false;
-	if (priv->published)
+	if (priv->published && !airoha_npu_is_mt7916_rx_only(priv->npu))
 		priv->retired = true;
 	return err;
 }
@@ -325,7 +344,7 @@ void mt7915_npu_cleanup(struct mt7915_dev *dev)
 	/* The legacy ABI has no documented DMA-drain acknowledgment. */
 	if (mt7915_npu_stop(dev))
 		dev_err(dev->mt76.dev, "NPU stop request failed\n");
-	retain = priv->published;
+	retain = priv->published && !airoha_npu_is_mt7916_rx_only(priv->npu);
 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
 		struct mt7915_npu_queue *q = &priv->q[i];
 
@@ -338,15 +357,15 @@ void mt7915_npu_cleanup(struct mt7915_dev *dev)
 		mt7915_npu_drop_partial(q);
 		if (retain)
 			continue;
-		if (priv->published) {
+		if (priv->published && !q->shared_desc) {
 			regmap_write(priv->npu->regmap, q->regs + 4, 0);
 			regmap_write(priv->npu->regmap, q->regs, 0);
 		}
-		if (q->desc)
+		if (q->desc && !q->shared_desc)
 			dma_free_coherent(priv->npu->dev,
 					  sizeof(*q->desc) * MT7915_NPU_DESC_NUM,
 					  q->desc, q->desc_dma);
-		if (q->buf)
+		if (q->buf && !q->shared_desc)
 			dma_free_coherent(priv->npu->dev,
 					  MT7915_NPU_BUF_SIZE * MT7915_NPU_DESC_NUM,
 					  q->buf, q->buf_dma);
@@ -391,6 +410,7 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	struct pci_host_bridge *bridge;
 	struct resource res;
 	enum airoha_npu_wlan_chip model;
+	bool is_98k;
 	u8 queue;
 	int i, j, err;
 
@@ -413,7 +433,9 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	npu = airoha_npu_get(device);
 	if (IS_ERR(npu))
 		return PTR_ERR(npu);
-	model = is_mt7916(&dev->mt76) ? AIROHA_NPU_WLAN_MT7916 :
+	is_98k = airoha_npu_is_mt7916_rx_only(npu);
+	model = is_98k ? MT7916_NPU_98K_DRIVER_MODEL :
+		is_mt7916(&dev->mt76) ? AIROHA_NPU_WLAN_MT7916 :
 		    (dev->dbdc_support ? AIROHA_NPU_WLAN_MT7915_DBDC : AIROHA_NPU_WLAN_MT7915);
 
 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
@@ -421,8 +443,10 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 		err = -ENOMEM;
 		goto put_npu;
 	}
-	/* The vendor mailbox uses P0 = 0 and P1 = 1. */
+	/* The vendor mailbox uses P0 = 0 and P1 = 1, and 2/3 on dual-PCIe 98K. */
 	priv->port = res.start == 0x1fa92000 || res.start == 0x1fc20000;
+	if (is_98k && dev->hif2)
+		priv->port = priv->port ? 3 : 2;
 	priv->model = model;
 	dev_info(device, "npu: host bridge %pR port %u model %d\n",
 		 &res, priv->port, model);
@@ -453,23 +477,25 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	}
 
 	/* Refuse an already configured host adapter, including a Wi-Fi 7 consumer. */
-	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
-		u32 base, count;
-		u32 regs;
+	if (!is_98k) {
+		for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
+			u32 base, count;
+			u32 regs;
 
-		if (!(priv->band_mask & BIT(i)))
-			continue;
-		regs = airoha_npu_wlan_get_queue_addr(npu, priv->q[i].band, false);
+			if (!(priv->band_mask & BIT(i)))
+				continue;
+			regs = airoha_npu_wlan_get_queue_addr(npu, priv->q[i].band, false);
 
-		err = regmap_read(npu->regmap, regs, &base);
-		if (err)
-			goto cleanup;
-		err = regmap_read(npu->regmap, regs + 4, &count);
-		if (err)
-			goto cleanup;
-		if (base || count) {
-			err = -EBUSY;
-			goto cleanup;
+			err = regmap_read(npu->regmap, regs, &base);
+			if (err)
+				goto cleanup;
+			err = regmap_read(npu->regmap, regs + 4, &count);
+			if (err)
+				goto cleanup;
+			if (base || count) {
+				err = -EBUSY;
+				goto cleanup;
+			}
 		}
 	}
 
@@ -480,22 +506,26 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 		goto cleanup;
 	}
 
-	mutex_lock(&mt7915_npu_lock);
-	if (!mt7915_npu_ba_pool)
-		mt7915_npu_ba_pool = dma_alloc_coherent(npu->dev, MT7915_NPU_BA_SIZE,
-						 &mt7915_npu_ba_dma, GFP_KERNEL);
-	priv->ba = mt7915_npu_ba_pool;
-	priv->ba_dma = mt7915_npu_ba_dma;
-	if (priv->ba)
-		mt7915_npu_ba_users++;
-	mutex_unlock(&mt7915_npu_lock);
-	if (!priv->ba) {
-		err = -ENOMEM;
-		goto cleanup;
-	}
-	if (upper_32_bits(priv->ba_dma)) {
-		err = -EOVERFLOW;
-		goto cleanup;
+	if (!is_98k) {
+		mutex_lock(&mt7915_npu_lock);
+		if (!mt7915_npu_ba_pool)
+			mt7915_npu_ba_pool = dma_alloc_coherent(npu->dev,
+								MT7915_NPU_BA_SIZE,
+								&mt7915_npu_ba_dma,
+								GFP_KERNEL);
+		priv->ba = mt7915_npu_ba_pool;
+		priv->ba_dma = mt7915_npu_ba_dma;
+		if (priv->ba)
+			mt7915_npu_ba_users++;
+		mutex_unlock(&mt7915_npu_lock);
+		if (!priv->ba) {
+			err = -ENOMEM;
+			goto cleanup;
+		}
+		if (upper_32_bits(priv->ba_dma)) {
+			err = -EOVERFLOW;
+			goto cleanup;
+		}
 	}
 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
 		struct mt7915_npu_queue *q = &priv->q[i];
@@ -506,12 +536,27 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 		q->regs = airoha_npu_wlan_get_queue_addr(npu, q->band, false);
 		q->irq = npu->irqs[q->band];
 		airoha_npu_wlan_disable_irq(npu, q->band);
-		q->desc = dma_alloc_coherent(npu->dev,
-					     sizeof(*q->desc) * MT7915_NPU_DESC_NUM,
-					     &q->desc_dma, GFP_KERNEL);
-		q->buf = dma_alloc_coherent(npu->dev,
-					    MT7915_NPU_BUF_SIZE * MT7915_NPU_DESC_NUM,
-					    &q->buf_dma, GFP_KERNEL);
+		if (is_98k) {
+			if (!npu->hostadpt_desc ||
+			    !npu->hostadpt_buf[q->band]) {
+				err = -ENODEV;
+				goto cleanup;
+			}
+			q->desc = npu->hostadpt_desc +
+				  q->band * AIROHA_NPU_HOSTADPT_RING_BYTES;
+			q->desc_dma = npu->hostadpt_desc_dma +
+				      q->band * AIROHA_NPU_HOSTADPT_RING_BYTES;
+			q->buf = npu->hostadpt_buf[q->band];
+			q->buf_dma = npu->hostadpt_buf_dma[q->band];
+			q->shared_desc = true;
+		} else {
+			q->desc = dma_alloc_coherent(npu->dev,
+						     sizeof(*q->desc) * MT7915_NPU_DESC_NUM,
+						     &q->desc_dma, GFP_KERNEL);
+			q->buf = dma_alloc_coherent(npu->dev,
+						    MT7915_NPU_BUF_SIZE * MT7915_NPU_DESC_NUM,
+						    &q->buf_dma, GFP_KERNEL);
+		}
 		if (!q->desc || !q->buf) {
 			err = -ENOMEM;
 			goto cleanup;
@@ -545,10 +590,12 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	mutex_unlock(&mt7915_npu_lock);
 	if (err)
 		goto cleanup;
-	err = mt7915_npu_send(dev, __ffs(priv->band_mask),
-			      WLAN_FUNC_SET_WAIT_HWNAT_INIT, 1, GFP_KERNEL);
-	if (err)
-		goto cleanup;
+	if (!is_98k) {
+		err = mt7915_npu_send(dev, __ffs(priv->band_mask),
+				      WLAN_FUNC_SET_WAIT_HWNAT_INIT, 1, GFP_KERNEL);
+		if (err)
+			goto cleanup;
+	}
 	/* Only authorized open-network BA sessions are admitted to the PPE. */
 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
 		if (!(priv->band_mask & BIT(i)))
@@ -565,14 +612,18 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 				      model, GFP_KERNEL);
 		if (err)
 			goto cleanup;
-		err = mt7915_npu_send(dev, i, WLAN_FUNC_SET_WAIT_DRAM_BA_NODE_ADDR,
-				      lower_32_bits(priv->ba_dma), GFP_KERNEL);
-		if (err)
-			goto cleanup;
+		if (!is_98k) {
+			err = mt7915_npu_send(dev, i,
+					      WLAN_FUNC_SET_WAIT_DRAM_BA_NODE_ADDR,
+					      lower_32_bits(priv->ba_dma),
+					      GFP_KERNEL);
+			if (err)
+				goto cleanup;
+		}
 	}
 	priv->direct = true;
-	dev_info(device, "NPU RX: model %u, port %u, open-network PPE ingress\n",
-			 model, priv->port);
+	dev_info(device, "NPU RX%s: model %u, port %u\n",
+		 is_98k ? " (98K)" : "", model, priv->port);
 	return 0;
 
 cleanup:
@@ -589,18 +640,24 @@ int mt7915_npu_rx_ring(struct mt7915_dev *dev, enum mt76_rxq_id qid,
 	struct mt7915_npu_queue *q;
 	unsigned int band = qid == MT_RXQ_BAND1;
 	struct pci_dev *pdev = to_pci_dev(dev->mt76.dev);
-	phys_addr_t base = pci_resource_start(pdev, 0);
+	phys_addr_t pcie_addr = pci_resource_start(pdev, 0) + regs;
 	u32 desc;
 	int err;
 
-	if (upper_32_bits(base + regs))
+	if (mt7915_npu_is_98k(dev) && band == 1 && dev->hif2) {
+		struct pci_dev *hif2_pdev = to_pci_dev(dev->hif2->dev);
+
+		pcie_addr = pci_resource_start(hif2_pdev, 0) + regs;
+	}
+
+	if (upper_32_bits(pcie_addr))
 		return -EOVERFLOW;
 	q = &dev->npu->q[band];
 	if (!(dev->npu->band_mask & BIT(band)))
 		return -EINVAL;
 	q->radio_regs = regs;
 	err = mt7915_npu_send(dev, band, WLAN_FUNC_SET_WAIT_PCIE_ADDR,
-			      lower_32_bits(base + regs), GFP_KERNEL);
+			      lower_32_bits(pcie_addr), GFP_KERNEL);
 	if (err)
 		return err;
 	err = mt7915_npu_send(dev, band, WLAN_FUNC_SET_WAIT_DESC, count, GFP_KERNEL);
@@ -619,6 +676,9 @@ int mt7915_npu_rx_ring(struct mt7915_dev *dev, enum mt76_rxq_id qid,
 	mt76_wr(dev, regs + 4, count);
 	mt76_wr(dev, regs + 8, count - 1);
 	mt76_wr(dev, regs + 0xc, 0);
+	dev_info(dev->mt76.dev,
+		 "NPU band%u RX ring programmed (reg=0x%08x, rxd=0x%08x, ndesc=%u)\n",
+		 band, lower_32_bits(pcie_addr), desc, count);
 	return 0;
 }
 
@@ -636,26 +696,64 @@ int mt7915_npu_start(struct mt7915_dev *dev)
 
 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
 		struct mt7915_npu_queue *q = &priv->q[i];
+		bool is_98k = airoha_npu_is_mt7916_rx_only(priv->npu);
+		u32 producer = 0;
 
 		if (!(priv->band_mask & BIT(i)))
 			continue;
 		if (!q->radio_desc)
 			return -EINVAL;
-		q->head = 0;
+		if (is_98k)
+			regmap_read(priv->npu->regmap, q->regs + 8, &producer);
+		q->head = producer % MT7915_NPU_DESC_NUM;
 		mt7915_npu_drop_partial(q);
 		for (int j = 0; j < MT7915_NPU_DESC_NUM; j++) {
 			q->desc[j].ctrl = 0;
 			q->desc[j].info = 0;
 			q->desc[j].vendor = 0;
 		}
-		regmap_write(priv->npu->regmap, q->regs + 4, MT7915_NPU_DESC_NUM);
-		regmap_write(priv->npu->regmap, q->regs + 8, 0);
-		regmap_write(priv->npu->regmap, q->regs + 0xc, 0);
-		dma_wmb();
-		regmap_write(priv->npu->regmap, q->regs, lower_32_bits(q->desc_dma));
+		if (is_98k) {
+			u32 base = 0;
+
+			regmap_read(priv->npu->regmap, q->regs, &base);
+			if (!base) {
+				regmap_write(priv->npu->regmap, q->regs + 4, MT7915_NPU_DESC_NUM);
+				regmap_write(priv->npu->regmap, q->regs + 8, 0);
+				regmap_write(priv->npu->regmap, q->regs + 0xc, 0);
+				dma_wmb();
+				regmap_write(priv->npu->regmap, q->regs, lower_32_bits(q->desc_dma));
+			} else {
+				regmap_write(priv->npu->regmap, q->regs + 0xc, q->head);
+			}
+		} else {
+			regmap_write(priv->npu->regmap, q->regs + 4, MT7915_NPU_DESC_NUM);
+			regmap_write(priv->npu->regmap, q->regs + 8, 0);
+			regmap_write(priv->npu->regmap, q->regs + 0xc, 0);
+			dma_wmb();
+			regmap_write(priv->npu->regmap, q->regs, lower_32_bits(q->desc_dma));
+		}
+	}
+
+	/* Publish both hostadpt ring bases before sending NPU_INIT_DONE so
+	 * 98K core0 exits its REG_RX_BASE(1) barrier cleanly first.
+	 */
+	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
+		struct mt7915_npu_queue *q = &priv->q[i];
+
+		if (!(priv->band_mask & BIT(i)))
+			continue;
 		priv->published = true;
 		napi_enable(&q->napi);
 		q->napi_enabled = true;
+		if (airoha_npu_is_mt7916_rx_only(priv->npu)) {
+			err = mt7915_npu_send(dev, i,
+					      WLAN_FUNC_SET_WAIT_IS_FORCE_TO_CPU,
+					      0, GFP_KERNEL);
+			if (err) {
+				mt7915_npu_stop(dev);
+				return err;
+			}
+		}
 		err = mt7915_npu_send(dev, i, WLAN_FUNC_SET_WAIT_NPU_INIT_DONE, 1, GFP_KERNEL);
 		if (err) {
 			mt7915_npu_stop(dev);
@@ -663,6 +761,7 @@ int mt7915_npu_start(struct mt7915_dev *dev)
 		}
 		airoha_npu_wlan_enable_irq(priv->npu, q->band);
 	}
+	priv->direct = true;
 	priv->started = true;
 	return 0;
 }
@@ -689,6 +788,22 @@ int mt7915_npu_ba(struct mt7915_dev *dev, unsigned int band, u16 wcid,
 				    &packed, sizeof(packed));
 }
 
+int mt7915_npu_bar(struct mt7915_dev *dev, unsigned int band, u16 wcid,
+		   u8 tid, u16 ssn)
+{
+	u32 packed;
+
+	if (!dev->npu)
+		return 0;
+	if (!wcid || wcid > MT7915_NPU_STA_MAX || tid > 7)
+		return 0;
+
+	packed = (tid & 0x7) | ((wcid & 0xff) << 3) | ((u32)(ssn & 0xfff) << 11);
+
+	return mt7915_npu_send(dev, band, WLAN_FUNC_SET_WAIT_BAR_INFO,
+			       packed, GFP_ATOMIC);
+}
+
 int mt7915_npu_sta_clear(struct mt7915_dev *dev, unsigned int band, u16 wcid)
 {
 	if (!dev->npu || !wcid || wcid > MT7915_NPU_STA_MAX)
@@ -705,6 +820,43 @@ void mt7915_npu_rx_status(struct mt7915_dev *dev, struct sk_buff *skb, u32 info)
 	struct mt7915_sta *msta;
 	struct ieee80211_vif *vif;
 	u8 reason = (info >> 16) & 31;
+
+	if (airoha_npu_is_mt7916_rx_only(dev->npu->npu)) {
+		u16 hash = FIELD_GET(NPU_RX_DMA_FOE_ID_MASK, info);
+
+		reason = FIELD_GET(NPU_RX_DMA_CRSN_MASK, info);
+		if (status->flag & RX_FLAG_8023) {
+			/* 98K NPU owns RX BA reordering and duplicate filtering
+			 * for offloaded 802.3 frames; A-MSDU subframes also
+			 * arrive as separate skbs sharing one CCMP PN, and
+			 * PPE-return vs direct NPU queues are not strictly
+			 * PN-ordered relative to each other.
+			 */
+			status->aggr = false;
+			status->flag |= RX_FLAG_DUP_VALIDATED |
+					RX_FLAG_PN_VALIDATED;
+			if (reason)
+				dev->npu->last_crsn = reason;
+			if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
+			    status->wcid && status->wcid->sta) {
+				msta = container_of(status->wcid,
+						    struct mt7915_sta, wcid);
+				if (msta->npu_authorized && msta->vif &&
+				    dev->npu->ppe) {
+					vif = container_of((void *)msta->vif,
+							   struct ieee80211_vif,
+							   drv_priv);
+					skb->dev = ieee80211_vif_to_wdev(vif)->netdev;
+					skb_reset_mac_header(skb);
+					skb_set_hash(skb, hash, PKT_HASH_TYPE_L4);
+					atomic64_inc(&dev->npu->ppe_learn);
+					airoha_ppe_dev_check_skb(dev->npu->ppe,
+								 skb, hash, true);
+				}
+			}
+		}
+		return;
+	}
 
 	/* Only trust reorder and replay checks explicitly reported by Clanker. */
 	if (info & MT7915_NPU_RX_PN_VALID)
@@ -750,8 +902,9 @@ static int mt7915_npu_status_show(struct seq_file *s, void *data)
 		return 0;
 	}
 
-	seq_printf(s, "model: %u\nport: %u\nstarted: %u\ndirect: %u\n",
-		   priv->model, priv->port, priv->started, priv->direct);
+	seq_printf(s, "model: %u\nport: %u\nstarted: %u\ndirect: %u\nppe_learn: %lld\nlast_crsn: 0x%02x\n",
+		   priv->model, priv->port, priv->started, priv->direct,
+		   atomic64_read(&priv->ppe_learn), priv->last_crsn);
 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
 		struct mt7915_npu_queue *q = &priv->q[i];
 

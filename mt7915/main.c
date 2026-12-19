@@ -417,26 +417,32 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 
 	mutex_lock(&dev->mt76.mutex);
 
-	/* Key changes retire NPU BA state before the new replay epoch. */
-	if (cmd == SET_KEY && sta) {
-		err = mt7915_npu_sta_clear(dev, phy->mt76->band_idx, wcid->idx);
-		if (err)
-			goto out;
-	} else if (cmd == SET_KEY && mt7915_npu_active(dev)) {
-		for (i = 1; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
-			struct mt76_wcid *peer;
-			struct mt7915_sta *peer_sta;
-
-			peer = rcu_dereference_protected(dev->mt76.wcid[i],
-					lockdep_is_held(&dev->mt76.mutex));
-			if (!peer || !peer->sta)
-				continue;
-			peer_sta = container_of(peer, struct mt7915_sta, wcid);
-			if (peer_sta->vif != mvif)
-				continue;
-			err = mt7915_npu_sta_clear(dev, phy->mt76->band_idx, i);
+	/* Key changes retire ClankerNPU BA state before the new replay epoch.
+	 * On 98K RX-only NPU, MT7916 MAC decrypts frames before WFDMA and keeps
+	 * hardware RX BA active across PTK/GTK installation and rekeying, so
+	 * clearing NPU BA here leaves A-MPDU streams without a reorder window.
+	 */
+	if (!mt7915_npu_is_98k(dev)) {
+		if (cmd == SET_KEY && sta) {
+			err = mt7915_npu_sta_clear(dev, phy->mt76->band_idx, wcid->idx);
 			if (err)
 				goto out;
+		} else if (cmd == SET_KEY && mt7915_npu_active(dev)) {
+			for (i = 1; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+				struct mt76_wcid *peer;
+				struct mt7915_sta *peer_sta;
+
+				peer = rcu_dereference_protected(dev->mt76.wcid[i],
+						lockdep_is_held(&dev->mt76.mutex));
+				if (!peer || !peer->sta)
+					continue;
+				peer_sta = container_of(peer, struct mt7915_sta, wcid);
+				if (peer_sta->vif != mvif)
+					continue;
+				err = mt7915_npu_sta_clear(dev, phy->mt76->band_idx, i);
+				if (err)
+					goto out;
+			}
 		}
 	}
 
@@ -1023,8 +1029,12 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
 				   params->buf_size);
 		ret = mt7915_mcu_add_rx_ba(dev, params, true);
-		/* Kite BA also reorders protected frames; PN stays with mac80211. */
-		if (!ret && msta->npu_authorized &&
+		/* Kite BA also reorders protected frames; PN stays with mac80211.
+		 * On 98K NPU, program BA window in lockstep with hardware RX BA even
+		 * when ADDBA arrives before hostapd marks the station AUTHORIZED; PPE
+		 * flow learning remains gated on msta->npu_authorized.
+		 */
+		if (!ret && (msta->npu_authorized || mt7915_npu_is_98k(dev)) &&
 		    vif->type == NL80211_IFTYPE_AP)
 			ret = mt7915_npu_ba(dev, msta->vif->phy->mt76->band_idx,
 					    msta->wcid.idx, tid, ssn,
@@ -1912,11 +1922,19 @@ static int mt7915_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	int ret;
 
 	if (old_state == IEEE80211_STA_AUTHORIZED && new_state < old_state) {
+		if (!mt7915_npu_is_98k(dev)) {
+			ret = mt7915_npu_sta_clear(dev, mvif->phy->mt76->band_idx,
+						   msta->wcid.idx);
+			if (ret)
+				return ret;
+		}
+		msta->npu_authorized = false;
+	} else if (mt7915_npu_is_98k(dev) &&
+		   old_state == IEEE80211_STA_ASSOC && new_state < old_state) {
 		ret = mt7915_npu_sta_clear(dev, mvif->phy->mt76->band_idx,
 					   msta->wcid.idx);
 		if (ret)
 			return ret;
-		msta->npu_authorized = false;
 	}
 	ret = mt76_sta_state(hw, vif, sta, old_state, new_state);
 	if (!ret && new_state == IEEE80211_STA_AUTHORIZED)
