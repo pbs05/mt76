@@ -1937,8 +1937,20 @@ static int mt7915_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			return ret;
 	}
 	ret = mt76_sta_state(hw, vif, sta, old_state, new_state);
-	if (!ret && new_state == IEEE80211_STA_AUTHORIZED)
+	if (!ret && new_state == IEEE80211_STA_AUTHORIZED) {
+		u16 rx_ba = 0;
+		unsigned int tid;
+
 		msta->npu_authorized = true;
+		if (mt7915_npu_active(dev) && !mt7915_npu_is_98k(dev) &&
+		    vif->type == NL80211_IFTYPE_AP) {
+			for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++)
+				if (rcu_access_pointer(msta->wcid.aggr[tid]))
+					rx_ba |= BIT(tid);
+			if (rx_ba)
+				ieee80211_stop_rx_ba_session(vif, rx_ba, sta->addr);
+		}
+	}
 	return ret;
 }
 
