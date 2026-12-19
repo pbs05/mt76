@@ -148,6 +148,7 @@ enum vow_drr_ctrl_id {
 struct mt7915_sta {
 	struct mt76_wcid wcid; /* must be first */
 	bool npu_authorized;
+	u64 intra_gen;
 
 	struct mt7915_vif *vif;
 
@@ -182,6 +183,9 @@ struct mt7915_vif_cap {
 
 struct mt7915_vif {
 	struct mt76_vif_link mt76; /* must be first */
+	u64 intra_epoch;
+	bool intra_isolated;
+	bool intra_stopped;
 
 	struct mt7915_vif_cap cap;
 	struct mt7915_sta sta;
@@ -585,6 +589,16 @@ void mt7915_mcu_rx_event(struct mt7915_dev *dev, struct sk_buff *skb);
 void mt7915_mcu_exit(struct mt7915_dev *dev);
 
 #ifdef CONFIG_MT7915_NPU
+void mt7915_intra_observe(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  struct sk_buff *skb, struct ieee80211_sta *ssta,
+			  struct ieee80211_sta *dsta);
+void mt7915_intra_isolate(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  bool isolate);
+void mt7915_intra_bss_active(struct ieee80211_hw *hw,
+			     struct ieee80211_vif *vif, bool active);
+void mt7915_intra_sta(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+		      bool authorized);
+void mt7915_intra_flush(struct mt7915_dev *dev);
 bool mt7915_npu_active(struct mt7915_dev *dev);
 bool mt7915_npu_is_98k(struct mt7915_dev *dev);
 int mt7915_npu_init(struct mt7915_dev *dev);
@@ -601,6 +615,28 @@ int mt7915_npu_sta_clear(struct mt7915_dev *dev, unsigned int band, u16 wcid);
 void mt7915_npu_rx_status(struct mt7915_dev *dev, struct sk_buff *skb, u32 info);
 void mt7915_npu_debugfs(struct mt7915_dev *dev, struct dentry *dir);
 #else
+static inline void mt7915_intra_sta(struct mt7915_dev *dev,
+				    struct ieee80211_sta *sta, bool authorized)
+{
+	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+
+	msta->npu_authorized = authorized;
+}
+
+static inline void mt7915_intra_isolate(struct ieee80211_hw *hw,
+					struct ieee80211_vif *vif, bool isolate)
+{
+}
+
+static inline void mt7915_intra_flush(struct mt7915_dev *dev)
+{
+}
+
+static inline void mt7915_intra_bss_active(struct ieee80211_hw *hw,
+					   struct ieee80211_vif *vif, bool active)
+{
+}
+
 static inline bool mt7915_npu_active(struct mt7915_dev *dev)
 {
 	return false;

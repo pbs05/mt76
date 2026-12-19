@@ -609,6 +609,7 @@ static int mt7915_mmio_wed_reset(struct mtk_wed_device *wed)
 
 	ASSERT_RTNL();
 
+	mt7915_intra_flush(dev);
 	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state))
 		return -EBUSY;
 

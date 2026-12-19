@@ -305,6 +305,7 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
 	int idx = msta->wcid.idx;
 
+	mt7915_intra_bss_active(hw, vif, false);
 	mt7915_mcu_add_bss_info(phy, vif, false);
 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
 
@@ -744,6 +745,7 @@ mt7915_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	int err;
 
+	mt7915_intra_bss_active(hw, vif, true);
 	mutex_lock(&dev->mt76.mutex);
 
 	mt7915_vif_check_caps(phy, vif);
@@ -764,6 +766,7 @@ mt7915_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 {
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 
+	mt7915_intra_bss_active(hw, vif, false);
 	mutex_lock(&dev->mt76.mutex);
 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
 	mutex_unlock(&dev->mt76.mutex);
@@ -946,6 +949,7 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 	int err;
 
+	mt7915_intra_sta(dev, sta, false);
 	err = mt7915_npu_sta_clear(dev, msta->vif->phy->mt76->band_idx,
 				   msta->wcid.idx);
 	if (err)
@@ -1413,6 +1417,7 @@ static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
 		set_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
 	else
 		clear_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
+	mt7915_intra_sta(dev, sta, msta->npu_authorized);
 
 	if (mtk_wed_device_active(&dev->mt76.mmio.wed) && enabled)
 		mt7915_sta_wed_set_4addr(dev, vif, sta);
@@ -1922,13 +1927,13 @@ static int mt7915_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	int ret;
 
 	if (old_state == IEEE80211_STA_AUTHORIZED && new_state < old_state) {
+		mt7915_intra_sta(dev, sta, false);
 		if (!mt7915_npu_is_98k(dev)) {
 			ret = mt7915_npu_sta_clear(dev, mvif->phy->mt76->band_idx,
 						   msta->wcid.idx);
 			if (ret)
 				return ret;
 		}
-		msta->npu_authorized = false;
 	} else if (mt7915_npu_is_98k(dev) &&
 		   old_state == IEEE80211_STA_ASSOC && new_state < old_state) {
 		ret = mt7915_npu_sta_clear(dev, mvif->phy->mt76->band_idx,
@@ -1941,7 +1946,7 @@ static int mt7915_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		u16 rx_ba = 0;
 		unsigned int tid;
 
-		msta->npu_authorized = true;
+		mt7915_intra_sta(dev, sta, true);
 		if (mt7915_npu_active(dev) && !mt7915_npu_is_98k(dev) &&
 		    vif->type == NL80211_IFTYPE_AP) {
 			for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++)
@@ -1955,6 +1960,10 @@ static int mt7915_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 }
 
 const struct ieee80211_ops mt7915_ops = {
+#ifdef CONFIG_MT7915_NPU
+	.intra_bss_offload = mt7915_intra_observe,
+	.bss_isolate_changed = mt7915_intra_isolate,
+#endif
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
 	.change_chanctx = ieee80211_emulate_change_chanctx,
