@@ -259,9 +259,11 @@ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
 	u32 irq_mask;
 	int err;
 
-	err = mt7915_npu_start(dev);
-	if (err)
-		return err;
+	if (test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
+		err = mt7915_npu_start(dev);
+		if (err)
+			return err;
+	}
 
 	if (dev->hif2)
 		hif1_ofs = MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0);
@@ -608,6 +610,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
 			ret = mt7915_npu_rx_ring(dev, MT_RXQ_BAND1,
 						MT7915_RX_RING_SIZE,
 						MT_RXQ_RING_BASE(MT_RXQ_BAND1) +
+						hif1_ofs +
 						MT_RXQ_ID(MT_RXQ_BAND1) * 0x10);
 		else
 			ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_BAND1],

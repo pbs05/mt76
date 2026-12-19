@@ -918,6 +918,10 @@ mt7915_init_hardware(struct mt7915_dev *dev, struct mt7915_phy *phy2)
 	if (ret)
 		return ret;
 
+	ret = mt7915_npu_start(dev);
+	if (ret)
+		return ret;
+
 	ret = mt7915_eeprom_init(dev);
 	if (ret < 0)
 		return ret;
