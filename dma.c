@@ -547,7 +547,7 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
 		t->ptr = NULL;
 
 		mt76_put_rxwi(dev, t);
-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+#if IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) || IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED)
 		/* the WO MCU owns the RX path only on WED v2, on newer
 		 * versions this buf1 bit carries no drop information
 		 */
@@ -613,7 +613,7 @@ mt76_dma_dequeue(struct mt76_dev *dev, struct mt76_queue *q, bool flush,
 			q->desc[idx].ctrl |= cpu_to_le32(MT_DMA_CTL_DMA_DONE);
 		else if (!(q->desc[idx].ctrl & cpu_to_le32(MT_DMA_CTL_DMA_DONE)))
 			return NULL;
-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+#if IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) || IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED)
 		/* on WED v3 the M_DONE bit signals that WED is done reading
 		 * the txfree descriptor; WED v2 does not set it
 		 */
@@ -1009,7 +1009,8 @@ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
 	bool more;
 
 	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
-	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
+	    ((IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) ||
+	      IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED)) &&
 	     mt76_queue_is_wed_tx_free(q))) {
 		dma_idx = mt76_dma_read_dma_idx(q, q->tail);
 		check_ddone = true;
