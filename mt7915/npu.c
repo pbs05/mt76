@@ -18,7 +18,7 @@
 #define MT7915_NPU_BUF_SIZE	4096
 #define MT7915_NPU_BA_SIZE	SZ_2M
 #define MT7915_NPU_RX_DONE	NPU_RX_DMA_DESC_DONE_MASK
-/* Clanker stores the total in the low field and the fragment in the high field. */
+/* The firmware stores the total in the low field and the fragment in the high field. */
 #define MT7915_NPU_RX_CUR_LEN	NPU_RX_DMA_DESC_LEN_MASK
 #define MT7915_NPU_RX_LEN	NPU_RX_DMA_DESC_CUR_LEN_MASK
 #define MT7915_NPU_RX_LAST	NPU_RX_DMA_DESC_LAST_MASK
@@ -35,7 +35,7 @@
 #define MT7915_NPU_PPE_HIT_FIN	0x10
 #define MT7916_NPU_98K_DRIVER_MODEL	2
 
-/* ClankerNPU host receive descriptor, 24 bytes on the wire. */
+/* NPU host receive descriptor, 24 bytes on the wire. */
 struct mt7915_npu_desc {
 	u32 ctrl;
 	u32 info;
@@ -612,11 +612,7 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	err = of_address_to_resource(bridge->dev.parent->of_node, 0, &res);
 	if (err)
 		return err;
-	/* PonWrt: an7581 boards describe the two PCIe host bridges at
-	 * 0x1fc00000 (pcie0) and 0x1fc20000 (pcie1). The vendor tree uses
-	 * 0x1fa91000/0x1fa92000 for the same blocks in its own DTS, so accept
-	 * both layouts.
-	 */
+	/* The two PCIe address maps use the same mailbox port numbering. */
 	if (res.start != 0x1fa91000 && res.start != 0x1fa92000 &&
 	    res.start != 0x1fc00000 && res.start != 0x1fc20000)
 		return -EOPNOTSUPP;
@@ -630,14 +626,12 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 		    (dev->dbdc_support ? AIROHA_NPU_WLAN_MT7915_DBDC : AIROHA_NPU_WLAN_MT7915);
 
 	priv = kvzalloc(sizeof(*priv), GFP_KERNEL);
-	if (priv) {
-		INIT_LIST_HEAD(&priv->intra_node);
-		priv->dev = dev;
-	}
 	if (!priv) {
 		err = -ENOMEM;
 		goto put_npu;
 	}
+	INIT_LIST_HEAD(&priv->intra_node);
+	priv->dev = dev;
 	priv->ppe_watch_hash = 0xffff;
 	/* The vendor mailbox uses P0 = 0 and P1 = 1, and 2/3 on dual-PCIe 98K. */
 	priv->port = res.start == 0x1fa92000 || res.start == 0x1fc20000;
@@ -1016,7 +1010,7 @@ int mt7915_npu_ba(struct mt7915_dev *dev, unsigned int band, u16 wcid,
 	if (size > 256)
 		return -EOPNOTSUPP;
 
-	/* ClankerNPU expects one packed u32, not an array of fields:
+	/* BA window mailbox word:
 	 * [31:20] SSN, [19:11] BA window, [10:3] WCID, [2:0] TID.
 	 */
 	packed = ((u32)(ssn & 0xfff) << 20) |
@@ -1135,7 +1129,7 @@ void mt7915_npu_rx_status(struct mt7915_dev *dev, struct sk_buff *skb, u32 info)
 		return;
 	}
 
-	/* Only trust reorder and replay checks explicitly reported by Clanker. */
+	/* Only trust reorder and replay checks explicitly reported by the NPU. */
 	if (info & MT7915_NPU_RX_PN_VALID)
 		status->flag |= RX_FLAG_PN_VALIDATED;
 	if (info & MT7915_NPU_RX_REORDERED) {
