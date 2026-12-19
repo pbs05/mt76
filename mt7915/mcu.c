@@ -39,6 +39,11 @@ static bool sr_scene_detect = true;
 module_param(sr_scene_detect, bool, 0644);
 MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
 
+static bool wed_red_enable = true;
+module_param(wed_red_enable, bool, 0644);
+MODULE_PARM_DESC(wed_red_enable,
+		 "Enable WA RED congestion drop when WED is active (default: 1)");
+
 static u8
 mt7915_mcu_get_sta_nss(u16 mcs_map)
 {
@@ -2479,7 +2484,8 @@ int mt7915_mcu_init_firmware(struct mt7915_dev *dev)
 	if (ret)
 		return ret;
 
-	return mt7915_mcu_set_red(dev, mtk_wed_device_active(&dev->mt76.mmio.wed));
+	return mt7915_mcu_set_red(dev, wed_red_enable &&
+				  mtk_wed_device_active(&dev->mt76.mmio.wed));
 }
 
 int mt7915_mcu_init(struct mt7915_dev *dev)
