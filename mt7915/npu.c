@@ -378,6 +378,11 @@ void mt7915_npu_cleanup(struct mt7915_dev *dev)
 	dev->npu = NULL;
 }
 
+static bool npu_enable = true;
+module_param(npu_enable, bool, 0644);
+MODULE_PARM_DESC(npu_enable,
+		 "Enable the Airoha NPU Wi-Fi RX offload path (default: 1)");
+
 int mt7915_npu_init(struct mt7915_dev *dev)
 {
 	struct device *device = dev->mt76.dev;
@@ -388,6 +393,9 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	enum airoha_npu_wlan_chip model;
 	u8 queue;
 	int i, j, err;
+
+	if (!npu_enable)
+		return -EOPNOTSUPP;
 
 	bridge = pci_find_host_bridge(to_pci_dev(device)->bus);
 	err = of_address_to_resource(bridge->dev.parent->of_node, 0, &res);
