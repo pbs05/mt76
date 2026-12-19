@@ -6,6 +6,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
+#include <linux/of.h>
 #include "../mt76_connac.h"
 #include "regs.h"
 
@@ -587,6 +588,19 @@ int mt7915_mcu_fw_log_2_host(struct mt7915_dev *dev, u8 type, u8 ctrl);
 int mt7915_mcu_fw_dbg_ctrl(struct mt7915_dev *dev, u32 module, u8 level);
 void mt7915_mcu_rx_event(struct mt7915_dev *dev, struct sk_buff *skb);
 void mt7915_mcu_exit(struct mt7915_dev *dev);
+
+/* Multi-profile images share mt7915e across boards with different NPU firmware. */
+static inline bool mt7915_has_airoha_offload(struct mt7915_dev *dev)
+{
+	struct device_node *np;
+	bool enabled;
+
+	np = of_parse_phandle(dev->mt76.dev->of_node, "airoha,npu", 0);
+	enabled = of_property_read_bool(np, "airoha,npu-mt7916-rx");
+	of_node_put(np);
+
+	return enabled;
+}
 
 #ifdef CONFIG_MT7915_NPU
 void mt7915_intra_observe(struct ieee80211_hw *hw, struct ieee80211_vif *vif,

@@ -605,7 +605,7 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	u8 queue;
 	int i, j, err;
 
-	if (!npu_enable)
+	if (!npu_enable || !mt7915_has_airoha_offload(dev))
 		return -EOPNOTSUPP;
 
 	bridge = pci_find_host_bridge(to_pci_dev(device)->bus);
