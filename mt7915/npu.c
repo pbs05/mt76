@@ -32,6 +32,7 @@
 /* EN7523 can return a slot index before SRAM auto-learning reaches 0x0f. */
 #define MT7915_NPU_PPE_FOE_UNHIT	0x0d
 #define MT7915_NPU_PPE_HIT_UNBIND	0x0e
+#define MT7915_NPU_PPE_HIT_FIN	0x10
 #define MT7916_NPU_98K_DRIVER_MODEL	2
 
 /* ClankerNPU host receive descriptor, 24 bytes on the wire. */
@@ -104,6 +105,8 @@ struct mt7915_npu {
 	atomic64_t ppe_unauthorized;
 	atomic64_t ppe_no_vif;
 	atomic64_t ppe_no_backend;
+	atomic64_t ppe_fin_submit;
+	atomic64_t ppe_fin_unsupported;
 };
 
 /* A DBDC radio needs both channels; independent radios need one each. */
@@ -443,6 +446,10 @@ static bool npu_fast_flag = true;
 module_param(npu_fast_flag, bool, 0644);
 MODULE_PARM_DESC(npu_fast_flag,
 		 "Enable 98K NPU 5GHz dual-core fast pipeline (default: 1)");
+
+static bool npu_fin_relearn;
+module_param(npu_fin_relearn, bool, 0644);
+MODULE_PARM_DESC(npu_fin_relearn, "Revalidate FIN TCP payload with a reason-aware PPE backend");
 
 int mt7915_npu_init(struct mt7915_dev *dev)
 {
@@ -922,6 +929,30 @@ void mt7915_npu_rx_status(struct mt7915_dev *dev, struct sk_buff *skb, u32 info)
 			if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
 			    (!status->wcid || !status->wcid->sta))
 				atomic64_inc(&dev->npu->ppe_no_sta);
+			if (reason == MT7915_NPU_PPE_HIT_FIN && READ_ONCE(npu_fin_relearn) &&
+			    status->wcid && status->wcid->sta) {
+				msta = container_of(status->wcid,
+						    struct mt7915_sta, wcid);
+				ppe = dev->npu->ppe;
+				if (msta->npu_authorized && msta->vif && ppe) {
+					vif = container_of((void *)msta->vif,
+							   struct ieee80211_vif,
+							   drv_priv);
+					if (vif->type != NL80211_IFTYPE_AP)
+						return;
+					if (!ppe->ops.check_skb_reason) {
+						atomic64_inc(&dev->npu->ppe_fin_unsupported);
+						return;
+					}
+					skb->dev = ieee80211_vif_to_wdev(vif)->netdev;
+					skb_reset_mac_header(skb);
+					skb_set_hash(skb, hash, PKT_HASH_TYPE_L4);
+					atomic64_inc(&dev->npu->ppe_fin_submit);
+					airoha_ppe_dev_check_skb_reason(ppe, skb,
+									hash, reason,
+									AIROHA_PPE_RX_GEM_NONE);
+				}
+			}
 			if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
 			    status->wcid && status->wcid->sta) {
 				msta = container_of(status->wcid,
@@ -1045,6 +1076,11 @@ static int mt7915_npu_ppe_show(struct seq_file *s, void *data)
 	for (reason = 0; reason < ARRAY_SIZE(priv->ppe_reason); reason++)
 		seq_printf(s, "reason_%02x=%lld\n", reason,
 			   atomic64_read(&priv->ppe_reason[reason]));
+	seq_printf(s, "fin_relearn=%u fin_supported=%u fin_submit=%lld fin_unsupported=%lld\n",
+		   READ_ONCE(npu_fin_relearn),
+		   !!(priv->ppe && priv->ppe->ops.check_skb_reason),
+		   atomic64_read(&priv->ppe_fin_submit),
+		   atomic64_read(&priv->ppe_fin_unsupported));
 	seq_printf(s, "watch_hash=0x%x\n", READ_ONCE(priv->ppe_watch_hash));
 	for (reason = 0; reason < ARRAY_SIZE(priv->ppe_watch_reason); reason++)
 		seq_printf(s, "watch_reason_%02x=%lld\n", reason,
