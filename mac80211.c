@@ -1334,6 +1334,8 @@ mt76_check_ccmp_pn(struct sk_buff *skb)
 
 	if (!(status->flag & RX_FLAG_DECRYPTED))
 		return;
+	if (status->flag & RX_FLAG_PN_VALIDATED)
+		return;
 
 	if (status->flag & RX_FLAG_ONLY_MONITOR)
 		return;
@@ -1585,6 +1587,7 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
 void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
 			   struct napi_struct *napi)
 {
+	bool npu_rx_reordered = q == MT_RXQ_NPU0 || q == MT_RXQ_NPU1;
 	struct sk_buff_head frames;
 	struct sk_buff *skb;
 
@@ -1592,7 +1595,8 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
 
 	while ((skb = __skb_dequeue(&dev->rx_skb[q])) != NULL) {
 		mt76_check_sta(dev, skb);
-		if (mtk_wed_device_active(&dev->mmio.wed) ||
+		if (npu_rx_reordered ||
+		    mtk_wed_device_active(&dev->mmio.wed) ||
 		    mt76_npu_device_active(dev))
 			__skb_queue_tail(&frames, skb);
 		else
