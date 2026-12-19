@@ -455,8 +455,13 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
 	mt7915_dma_disable(dev, true);
 
 	ret = mt7915_npu_init(dev);
-	if (ret)
+	if (ret == -EOPNOTSUPP) {
+		/* NPU RX offload is optional: keep WED/probe working. */
+		dev_info(mdev->dev,
+			 "NPU WLAN offload not supported, continuing without it\n");
+	} else if (ret) {
 		return ret;
+	}
 
 	if (mtk_wed_device_active(&mdev->mmio.wed)) {
 		if (!is_mt798x(mdev)) {

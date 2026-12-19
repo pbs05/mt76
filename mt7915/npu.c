@@ -393,7 +393,13 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 	err = of_address_to_resource(bridge->dev.parent->of_node, 0, &res);
 	if (err)
 		return err;
-	if (res.start != 0x1fa91000 && res.start != 0x1fa92000)
+	/* PonWrt: an7581 boards describe the two PCIe host bridges at
+	 * 0x1fc00000 (pcie0) and 0x1fc20000 (pcie1). The vendor tree uses
+	 * 0x1fa91000/0x1fa92000 for the same blocks in its own DTS, so accept
+	 * both layouts.
+	 */
+	if (res.start != 0x1fa91000 && res.start != 0x1fa92000 &&
+	    res.start != 0x1fc00000 && res.start != 0x1fc20000)
 		return -EOPNOTSUPP;
 
 	npu = airoha_npu_get(device);
@@ -408,8 +414,10 @@ int mt7915_npu_init(struct mt7915_dev *dev)
 		goto put_npu;
 	}
 	/* The vendor mailbox uses P0 = 0 and P1 = 1. */
-	priv->port = res.start == 0x1fa92000;
+	priv->port = res.start == 0x1fa92000 || res.start == 0x1fc20000;
 	priv->model = model;
+	dev_info(device, "npu: host bridge %pR port %u model %d\n",
+		 &res, priv->port, model);
 	priv->band_mask = dev->dbdc_support ? GENMASK(1, 0) :
 			  BIT(dev->phy.mt76->band_idx);
 	mutex_lock(&mt7915_npu_lock);
